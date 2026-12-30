@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Future-Proof — A Letter to the Future</title>
+    <link rel="stylesheet" href="static/css/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Future-Proof</h1>
+            <p class="tagline">Seal a message. Open it when the time is right.</p>
+        </header>
+
+        <!-- TABS -->
+        <div class="tabs">
+            <button class="tab active" data-tab="lock">Lock a Vault</button>
+            <button class="tab" data-tab="unlock">Open a Vault</button>
+        </div>
+
+        <!-- LOCK SCREEN -->
+        <section id="lock-screen" class="screen active">
+            <label for="message">Your message</label>
+            <textarea id="message" placeholder="Write something for the future..."></textarea>
+
+            <label for="unlock-date">Unlock date & time</label>
+            <input type="datetime-local" id="unlock-date">
+
+            <button id="lock-btn" class="btn-primary">Seal the Vault</button>
+
+            <div id="lock-progress" class="progress hidden">
+                <div class="progress-bar"></div>
+                <p class="progress-text">Sealing your message...</p>
+            </div>
+
+            <div id="lock-result" class="result hidden">
+                <p>Your vault is sealed!</p>
+                <p class="small">Download the file and keep it safe. It can only be opened on or after the unlock date.</p>
+                <button id="download-btn" class="btn-secondary">Download Vault File</button>
+            </div>
+        </section>
+
+        <!-- UNLOCK SCREEN -->
+        <section id="unlock-screen" class="screen">
+            <label for="vault-file">Upload your vault file</label>
+            <input type="file" id="vault-file" accept=".timebox">
+
+            <button id="unlock-btn" class="btn-primary" disabled>Open the Vault</button>
+
+            <div id="unlock-progress" class="progress hidden">
+                <div class="progress-bar"></div>
+                <p class="progress-text">Verifying time-lock...</p>
+            </div>
+
+            <div id="unlock-result" class="result hidden">
+                <div class="message-box"></div>
+            </div>
+        </section>
+
+        <footer>
+            <p class="small">Future-Proof uses a cryptographic time-lock. The vault cannot be opened before the set date — not even by the creator.</p>
+        </footer>
+    </div>
+
+    <script src="static/js/app.js"></script>
+</body>
+</html>

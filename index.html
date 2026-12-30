@@ -4,13 +4,32 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Future-Proof — A Letter to the Future</title>
+    <meta name="description" content="Seal a message. Open it when the time is right. A cryptographic time-lock vault.">
+
+    <!-- ===== ICONS & FAVICONS ===== -->
+    <link rel="icon" type="image/svg+xml" href="static/images/icon.svg">
+    <link rel="apple-touch-icon" href="static/images/icon.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="static/images/logo-horizontal-dark.png">
+    <link rel="icon" type="image/png" sizes="512x512" href="static/images/logo-stacked.png">
+
+    <!-- ===== OPEN GRAPH (for social sharing previews) ===== -->
+    <meta property="og:title" content="Future-Proof — A Letter to the Future">
+    <meta property="og:description" content="Seal a message. Open it when the time is right.">
+    <meta property="og:image" content="static/images/og-image.png">
+    <meta property="og:type" content="website">
+
     <link rel="stylesheet" href="static/css/style.css">
 </head>
 <body>
     <div class="container">
         <header>
-            <h1>Future-Proof</h1>
-            <p class="tagline">Seal a message. Open it when the time is right.</p>
+            <div class="logo-wrapper">
+                <img src="static/images/icon.png" alt="Future-Proof logo" class="logo">
+                <div class="logo-text">
+                    <h1>Future-Proof</h1>
+                    <p class="tagline">Seal a message. Open it when the time is right.</p>
+                </div>
+            </div>
         </header>
 
         <!-- TABS -->
@@ -44,7 +63,7 @@
         <!-- UNLOCK SCREEN -->
         <section id="unlock-screen" class="screen">
             <label for="vault-file">Upload your vault file</label>
-            <input type="file" id="vault-file" accept=".timebox">
+            <input type="file" id="vault-file" accept=".futureproof">
 
             <button id="unlock-btn" class="btn-primary" disabled>Open the Vault</button>
 

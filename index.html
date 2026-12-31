@@ -41,6 +41,10 @@
             <label for="message">Your message</label>
             <textarea id="message" placeholder="Write something for the future..."></textarea>
 
+            <label for="lock-file">Or lock a file (any type, up to 25 MB)</label>
+            <input type="file" id="lock-file">
+            <button type="button" id="clear-file-btn" class="btn-link hidden">Remove file</button>
+
             <label for="unlock-date">Unlock date & time</label>
             <input type="datetime-local" id="unlock-date">
 
@@ -72,6 +76,11 @@
 
             <div id="unlock-result" class="result hidden">
                 <div class="message-box"></div>
+                <div id="file-output" class="hidden">
+                    <p id="file-name"></p>
+                    <img id="file-preview" class="preview hidden" alt="Preview of the unlocked image">
+                    <a id="file-download" class="btn-secondary">Download File</a>
+                </div>
             </div>
         </section>
 

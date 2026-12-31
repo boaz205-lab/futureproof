@@ -11,7 +11,7 @@ Future-Proof is a zero-dependency, client-side cryptographic time-lock vault. Wr
 No `npm install`, no build tools, and no backend server required.
 
 ```bash
-git clone https://github.com/<your-username>/futureproof.git
+git clone https://github.com/boaz205-lab/futureproof.git
 cd futureproof
 ```
 

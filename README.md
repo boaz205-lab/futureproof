@@ -2,7 +2,7 @@
 
 **Seal a message today. Open it when the time is right—and not a second before.**
 
-Future-Proof is a zero-dependency, client-side cryptographic time-lock vault. Write a message, pick a future date and time, download your encrypted `.futureproof` file, and shut down your computer. When the target date arrives, you (or anyone you share the file with) can clone this repository on any machine and unlock the vault in milliseconds.
+Future-Proof is a zero-dependency, client-side cryptographic time-lock vault. Write a message or choose a file, pick a future date and time, download your encrypted `.futureproof` file, and shut down your computer. When the target date arrives, you (or anyone you share the file with) can clone this repository on any machine and unlock the vault in milliseconds.
 
 ---
 
@@ -17,7 +17,7 @@ cd futureproof
 
 Open `index.html` directly in any modern web browser (or serve it with any static file server).
 
-1. **Lock a Vault:** Enter your message, pick an unlock date/time, click **Seal the Vault**, and download the `.futureproof` file.
+1. **Lock a Vault:** Enter a message or choose a file (up to 25 MB), pick an unlock date/time, click **Seal the Vault**, and download the `.futureproof` file.
 2. **Open a Vault:** On or after the unlock date, open `index.html` on any computer, upload the `.futureproof` file, and click **Open the Vault**.
 
 ---
@@ -32,6 +32,8 @@ Unlike traditional password-protected archives or server-side timers, Future-Pro
 4. **Instant Future Unlock:** Your computer can stay completely powered off while waiting. Once the target date arrives, the independent nodes of the **League of Entropy** combine their threshold shares to publish the BLS signature \(\sigma_R\) for round R. Future-Proof fetches \(\sigma_R\) from multiple resilient mirrors and decrypts your file in milliseconds.
 
 ---
+
+**Files:** a file and its name are encrypted with a random AES-256-GCM key, and only that key is time-locked. PNG, JPEG, GIF and WebP images are previewed after unlocking; other types are downloaded.
 
 ## Technologies & Concepts Applied
 
@@ -49,7 +51,7 @@ Unlike traditional password-protected archives or server-side timers, Future-Pro
 * **Offline-While-Waiting:** Close the browser, shut down your computer, or move across devices—time is tracked externally by the global beacon, not by a local background process.
 * **Cross-Machine Portability:** Lock a `.futureproof` file on Computer A and unlock it years later on Computer B with a fresh clone of the repository.
 * **Instant Decryption:** Unlocking takes milliseconds once the timestamp passes (unlike CPU-heavy sequential hashchains or proof-of-work puzzles).
-* **Zero Setup & Near-Zero RAM:** Self-contained static HTML/CSS/JS with a 1 MB message limit, a 2 MB upload limit and buffer wiping to keep memory usage minimal.
+* **Zero Setup & Near-Zero RAM:** Self-contained static HTML/CSS/JS with a 1 MB message limit, a 25 MB file limit and buffer wiping to keep memory usage minimal.
 
 ---
 

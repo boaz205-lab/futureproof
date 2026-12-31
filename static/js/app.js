@@ -1,12 +1,68 @@
+// Future-Proof: Computer A -> Computer B Threshold Time-Lock Vault
+// Requires static/js/tlock.bundle.js loaded before this script.
+
+const {
+    timelockEncrypt,
+    timelockDecrypt,
+    roundAt,
+    roundTime,
+    HttpChainClient,
+    Buffer
+} = window.TlockLib;
+
+// drand mainnet "quicknet" parameters. Pinned here so that a faulty or malicious
+// mirror cannot substitute its own public key.
+const CHAIN_INFO = {
+    public_key: '83cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a',
+    period: 3,
+    genesis_time: 1692803367,
+    hash: '52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971',
+    schemeID: 'bls-unchained-g1-rfc9380',
+    metadata: { beaconID: 'quicknet' }
+};
+
+const DRAND_URLS = [
+    'https://api.drand.sh',
+    'https://api2.drand.sh',
+    'https://api3.drand.sh',
+    'https://drand.cloudflare.com'
+];
+
+const MAX_MESSAGE_BYTES = 1024 * 1024;
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+// Asks all mirrors at once and takes the first successful answer.
+// tlock-js verifies the returned signature against the pinned public key.
+function createResilientClient() {
+    const options = { disableBeaconVerification: false, noCache: false };
+    const chainFor = baseUrl => ({ baseUrl, info: async () => CHAIN_INFO });
+    const clients = DRAND_URLS.map(
+        url => new HttpChainClient(chainFor(`${url}/${CHAIN_INFO.hash}`), options)
+    );
+    const race = request => Promise.any(clients.map(request));
+
+    return {
+        options,
+        chain: () => chainFor(`${DRAND_URLS[0]}/${CHAIN_INFO.hash}`),
+        get: round => race(client => client.get(round)),
+        latest: () => race(client => client.latest())
+    };
+}
+
 let lockedVaultData = null;
 let uploadedVaultData = null;
 
 // Prevent selecting past dates in the UI picker
 const unlockDateInput = document.getElementById('unlock-date');
-const localNow = new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
-    .toISOString()
-    .slice(0, 16);
-unlockDateInput.min = localNow;
+function setMinDate() {
+    const now = new Date();
+    unlockDateInput.min = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
+        .toISOString()
+        .slice(0, 16);
+}
+setMinDate();
+// Keep the limit current if the page stays open for a long time
+unlockDateInput.addEventListener('focus', setMinDate);
 
 // --- Tab Switching ---
 document.querySelectorAll('.tab').forEach(tab => {
@@ -18,16 +74,16 @@ document.querySelectorAll('.tab').forEach(tab => {
     });
 });
 
-// --- Lock Vault Button ---
+// --- COMPUTER A: Lock Vault ---
 document.getElementById('lock-btn').addEventListener('click', async () => {
-    const message = document.getElementById('message').value.trim();
+    const message = document.getElementById('message').value;
     const unlockDate = unlockDateInput.value;
     const lockBtn = document.getElementById('lock-btn');
     const progressEl = document.getElementById('lock-progress');
     const progressText = progressEl.querySelector('.progress-text');
     const resultEl = document.getElementById('lock-result');
 
-    if (!message || !unlockDate) {
+    if (!message.trim() || !unlockDate) {
         alert('Please fill in both fields.');
         return;
     }
@@ -38,49 +94,53 @@ document.getElementById('lock-btn').addEventListener('click', async () => {
         return;
     }
 
+    if (new TextEncoder().encode(message).length > MAX_MESSAGE_BYTES) {
+        alert('Message exceeds the 1 MB limit.');
+        return;
+    }
+
+    lockedVaultData = null;
     resultEl.classList.add('hidden');
     progressEl.classList.remove('hidden');
     lockBtn.disabled = true;
 
     try {
-        const rawSeed = crypto.getRandomValues(new Uint8Array(32));
-        const boundSeed = await bindSeedWithTimestamp(rawSeed, unlockTime);
+        document.documentElement.style.setProperty('--progress', '50%');
 
-        const key = await deriveKeyFromSeed(boundSeed, (pct) => {
-            document.documentElement.style.setProperty('--progress', pct + '%');
-            progressText.textContent = `Sealing your message... ${pct}%`;
-        });
+        // First round published at or after the chosen time, never before it
+        let targetRound = roundAt(unlockTime, CHAIN_INFO);
+        if (roundTime(CHAIN_INFO, targetRound) < unlockTime) targetRound += 1;
 
-        progressText.textContent = 'Finalizing...';
+        progressText.textContent = `Sealing vault to round #${targetRound}...`;
 
-        const cryptoKey = await crypto.subtle.importKey(
-            'raw', key, { name: 'AES-GCM' }, false, ['encrypt']
-        );
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        const encoded = new TextEncoder().encode(message);
-        const ciphertext = await crypto.subtle.encrypt(
-            { name: 'AES-GCM', iv }, cryptoKey, encoded
-        );
+        const payload = Buffer.from(message, 'utf8');
+        const ciphertext = await timelockEncrypt(targetRound, payload, createResilientClient());
+
+        // Immediately wipe plaintext from RAM & textarea
+        payload.fill(0);
+        document.getElementById('message').value = '';
 
         lockedVaultData = {
-            version: 1,
-            unlockTime,
-            seed: Array.from(rawSeed),
-            iv: Array.from(iv),
-            ciphertext: Array.from(new Uint8Array(ciphertext))
+            version: 2,
+            scheme: 'drand-tlock',
+            chainHash: CHAIN_INFO.hash,
+            targetRound,
+            unlockTime, // Display hint only — changing this cannot unlock the vault
+            ciphertext
         };
 
+        document.documentElement.style.setProperty('--progress', '100%');
         resultEl.classList.remove('hidden');
     } catch (err) {
-        alert('Failed to seal the vault.');
         console.error(err);
+        alert('Could not seal the vault. See the browser console for details.');
     } finally {
         progressEl.classList.add('hidden');
         lockBtn.disabled = false;
     }
 });
 
-// --- Download Vault File ---
+// --- COMPUTER A: Download Vault File ---
 document.getElementById('download-btn').addEventListener('click', () => {
     if (!lockedVaultData) return;
 
@@ -89,11 +149,14 @@ document.getElementById('download-btn').addEventListener('click', () => {
     const a = document.createElement('a');
     a.href = url;
     a.download = `futureproof-${lockedVaultData.unlockTime}.futureproof`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    // Give the browser time to start the download before releasing the blob
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
-// --- Upload Vault File ---
+// --- COMPUTER B: Upload Vault File ---
 document.getElementById('vault-file').addEventListener('change', (e) => {
     const file = e.target.files[0];
     const unlockBtn = document.getElementById('unlock-btn');
@@ -104,6 +167,11 @@ document.getElementById('vault-file').addEventListener('change', (e) => {
     resultEl.classList.add('hidden');
 
     if (!file) return;
+    if (file.size > MAX_FILE_BYTES) {
+        alert('Vault file exceeds 2 MB limit.');
+        e.target.value = '';
+        return;
+    }
 
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -111,14 +179,12 @@ document.getElementById('vault-file').addEventListener('change', (e) => {
             const parsed = JSON.parse(event.target.result);
             const isValid =
                 parsed &&
-                typeof parsed.unlockTime === 'number' &&
-                Array.isArray(parsed.seed) && parsed.seed.length === 32 &&
-                Array.isArray(parsed.iv) && parsed.iv.length === 12 &&
-                Array.isArray(parsed.ciphertext) && parsed.ciphertext.length > 0;
+                parsed.scheme === 'drand-tlock' &&
+                parsed.chainHash === CHAIN_INFO.hash &&
+                typeof parsed.ciphertext === 'string' &&
+                parsed.ciphertext.includes('-----BEGIN AGE ENCRYPTED FILE-----');
 
-            if (!isValid) {
-                throw new Error('Invalid vault schema');
-            }
+            if (!isValid) throw new Error('Invalid vault schema');
 
             uploadedVaultData = parsed;
             unlockBtn.disabled = false;
@@ -130,18 +196,25 @@ document.getElementById('vault-file').addEventListener('change', (e) => {
     reader.readAsText(file);
 });
 
-// --- Unlock Vault Button ---
+// Turns a decryption failure into an accurate explanation
+function unlockErrorMessage(err) {
+    // The round comes from the encrypted file itself, not the editable unlockTime hint
+    const early = /too early.*round (\d+)/.exec(err.message);
+    if (early) {
+        const opensAt = new Date(roundTime(CHAIN_INFO, Number(early[1])));
+        return `This vault is still locked.\n\nIt opens: ${opensAt.toLocaleString()}`;
+    }
+    // Promise.any rejects with AggregateError when every mirror fails
+    if (err.name === 'AggregateError') {
+        return 'Could not reach the drand network. Check your internet connection and try again. ' +
+            'If the unlock time was only seconds ago, wait a moment.';
+    }
+    return 'Could not open this vault. The file may be damaged or altered.';
+}
+
+// --- COMPUTER B: Instant Unlock (When Date Arrives) ---
 document.getElementById('unlock-btn').addEventListener('click', async () => {
     if (!uploadedVaultData) return;
-
-    if (Date.now() < uploadedVaultData.unlockTime) {
-        const remaining = uploadedVaultData.unlockTime - Date.now();
-        const days = Math.floor(remaining / (1000 * 60 * 60 * 24));
-        const hours = Math.floor((remaining % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-        const minutes = Math.ceil((remaining % (1000 * 60 * 60)) / (1000 * 60));
-        alert(`⏰ This vault is still sealed.\n\nIt unlocks in ${days} days, ${hours} hours, and ${minutes} minutes.`);
-        return;
-    }
 
     const unlockBtn = document.getElementById('unlock-btn');
     const progressEl = document.getElementById('unlock-progress');
@@ -153,62 +226,27 @@ document.getElementById('unlock-btn').addEventListener('click', async () => {
     unlockBtn.disabled = true;
 
     try {
-        const rawSeed = new Uint8Array(uploadedVaultData.seed);
-        const boundSeed = await bindSeedWithTimestamp(rawSeed, uploadedVaultData.unlockTime);
+        document.documentElement.style.setProperty('--progress', '50%');
+        progressText.textContent = 'Retrieving beacon signature...';
 
-        const key = await deriveKeyFromSeed(boundSeed, (pct) => {
-            document.documentElement.style.setProperty('--progress', pct + '%');
-            progressText.textContent = `Verifying time-lock... ${pct}%`;
-        });
+        const client = createResilientClient();
 
-        progressText.textContent = 'Decrypting...';
+        // Unlocks in milliseconds once the target round has been reached;
+        // automatically throws if the date has not arrived yet (a fast device clock does not help:
+        // the signature does not exist yet).
+        const decryptedBytes = await timelockDecrypt(uploadedVaultData.ciphertext, client);
 
-        const cryptoKey = await crypto.subtle.importKey(
-            'raw', key, { name: 'AES-GCM' }, false, ['decrypt']
-        );
-        const iv = new Uint8Array(uploadedVaultData.iv);
-        const ciphertext = new Uint8Array(uploadedVaultData.ciphertext);
-        const decrypted = await crypto.subtle.decrypt(
-            { name: 'AES-GCM', iv }, cryptoKey, ciphertext
-        );
+        document.documentElement.style.setProperty('--progress', '100%');
+        const message = new TextDecoder().decode(decryptedBytes);
+        decryptedBytes.fill(0);
 
-        const message = new TextDecoder().decode(decrypted);
         resultEl.querySelector('.message-box').textContent = message;
         resultEl.classList.remove('hidden');
     } catch (err) {
-        alert('Failed to decrypt. The vault file may be corrupted or tampered with.');
+        console.error(err);
+        alert(unlockErrorMessage(err));
     } finally {
         progressEl.classList.add('hidden');
         unlockBtn.disabled = false;
     }
 });
-
-// --- CRYPTO ENGINE ---
-const HASH_ITERATIONS = 2_000_000;
-
-async function sha256(data) {
-    const hash = await crypto.subtle.digest('SHA-256', data);
-    return new Uint8Array(hash);
-}
-
-async function bindSeedWithTimestamp(rawSeed, unlockTime) {
-    const timeBytes = new TextEncoder().encode(String(unlockTime));
-    const combined = new Uint8Array(rawSeed.length + timeBytes.length);
-    combined.set(rawSeed);
-    combined.set(timeBytes, rawSeed.length);
-    return sha256(combined);
-}
-
-async function deriveKeyFromSeed(seed, onProgress) {
-    let current = seed;
-    const interval = Math.floor(HASH_ITERATIONS / 100);
-
-    for (let i = 0; i < HASH_ITERATIONS; i++) {
-        current = await sha256(current);
-        if (i % interval === 0 && onProgress) {
-            onProgress(Math.floor((i / HASH_ITERATIONS) * 100));
-        }
-    }
-    if (onProgress) onProgress(100);
-    return current;
-}

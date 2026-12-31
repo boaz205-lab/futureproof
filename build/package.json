@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "scripts": {
+    "build": "esbuild entry.js --bundle --minify --format=iife --global-name=TlockLib --platform=browser --define:global=globalThis --outfile=../static/js/tlock.bundle.js"
+  },
+  "dependencies": { "tlock-js": "0.9.0", "buffer": "6.0.3" },
+  "devDependencies": { "esbuild": "0.28.2" }
+}

@@ -29,7 +29,9 @@ const DRAND_URLS = [
 ];
 
 const MAX_MESSAGE_BYTES = 1024 * 1024;
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_LOCK_FILE_BYTES = 25 * 1024 * 1024;
+// Base64 makes a vault about a third larger than the file inside it
+const MAX_VAULT_BYTES = 36 * 1024 * 1024;
 
 // Asks all mirrors at once and takes the first successful answer.
 // tlock-js verifies the returned signature against the pinned public key.
@@ -48,6 +50,118 @@ function createResilientClient() {
         latest: () => race(client => client.latest())
     };
 }
+
+// --- File helpers ---
+function bytesToBase64(bytes) {
+    let binary = '';
+    // Convert in chunks: passing millions of arguments at once would overflow
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+}
+
+function base64ToBytes(text) {
+    const binary = atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+}
+
+// Encrypts the file with a fresh AES key. Only that key is time-locked.
+// Plaintext layout: [4-byte header length][JSON header: name][file bytes]
+async function sealFile(file, targetRound) {
+    const header = new TextEncoder().encode(JSON.stringify({ name: file.name }));
+    const content = new Uint8Array(await file.arrayBuffer());
+
+    const plain = new Uint8Array(4 + header.length + content.length);
+    new DataView(plain.buffer).setUint32(0, header.length);
+    plain.set(header, 4);
+    plain.set(content, 4 + header.length);
+
+    const rawKey = crypto.getRandomValues(new Uint8Array(32));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['encrypt']);
+    const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+
+    const keyBuffer = Buffer.from(rawKey);
+    const lockedKey = await timelockEncrypt(targetRound, keyBuffer, createResilientClient());
+
+    plain.fill(0);
+    content.fill(0);
+    rawKey.fill(0);
+    keyBuffer.fill(0);
+
+    return { lockedKey, iv: bytesToBase64(iv), data: bytesToBase64(data) };
+}
+
+async function openFile(vault) {
+    const rawKey = await timelockDecrypt(vault.lockedKey, createResilientClient());
+    const key = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['decrypt']);
+    rawKey.fill(0);
+
+    // Throws if the data was altered in any way
+    const plain = new Uint8Array(await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: base64ToBytes(vault.iv) }, key, base64ToBytes(vault.data)
+    ));
+
+    const headerLength = new DataView(plain.buffer).getUint32(0);
+    const header = JSON.parse(new TextDecoder().decode(plain.subarray(4, 4 + headerLength)));
+    // Strip path separators and control characters from the stored name
+    const name = String(header.name).replace(/[\\/\u0000-\u001f\u007f]/g, '_') || 'unlocked-file';
+
+    return { name, content: plain.subarray(4 + headerLength) };
+}
+
+// Decides from the file's first bytes. Only these formats are previewed, never SVG or HTML.
+function imageType(bytes) {
+    const start = String.fromCharCode(...bytes.subarray(0, 12));
+    if (start.startsWith('\x89PNG')) return 'image/png';
+    if (start.startsWith('\xff\xd8\xff')) return 'image/jpeg';
+    if (start.startsWith('GIF8')) return 'image/gif';
+    if (start.startsWith('RIFF') && start.slice(8) === 'WEBP') return 'image/webp';
+    return null;
+}
+
+let outputUrls = [];
+
+function clearFileOutput() {
+    outputUrls.forEach(url => URL.revokeObjectURL(url));
+    outputUrls = [];
+    document.getElementById('file-output').classList.add('hidden');
+    document.getElementById('file-preview').removeAttribute('src');
+    document.getElementById('file-preview').classList.add('hidden');
+    document.getElementById('file-download').removeAttribute('href');
+}
+
+function showFile({ name, content }) {
+    const link = document.getElementById('file-download');
+    const url = URL.createObjectURL(new Blob([content], { type: 'application/octet-stream' }));
+    outputUrls.push(url);
+    link.href = url;
+    link.download = name;
+    document.getElementById('file-name').textContent = name;
+
+    const type = imageType(content);
+    if (type) {
+        const preview = document.getElementById('file-preview');
+        const previewUrl = URL.createObjectURL(new Blob([content], { type }));
+        outputUrls.push(previewUrl);
+        preview.src = previewUrl;
+        preview.classList.remove('hidden');
+    }
+    document.getElementById('file-output').classList.remove('hidden');
+}
+
+const lockFileInput = document.getElementById('lock-file');
+const clearFileBtn = document.getElementById('clear-file-btn');
+lockFileInput.addEventListener('change', () => {
+    clearFileBtn.classList.toggle('hidden', !lockFileInput.files.length);
+});
+clearFileBtn.addEventListener('click', () => {
+    lockFileInput.value = '';
+    clearFileBtn.classList.add('hidden');
+});
 
 let lockedVaultData = null;
 let uploadedVaultData = null;
@@ -77,14 +191,15 @@ document.querySelectorAll('.tab').forEach(tab => {
 // --- COMPUTER A: Lock Vault ---
 document.getElementById('lock-btn').addEventListener('click', async () => {
     const message = document.getElementById('message').value;
+    const file = lockFileInput.files[0];
     const unlockDate = unlockDateInput.value;
     const lockBtn = document.getElementById('lock-btn');
     const progressEl = document.getElementById('lock-progress');
     const progressText = progressEl.querySelector('.progress-text');
     const resultEl = document.getElementById('lock-result');
 
-    if (!message.trim() || !unlockDate) {
-        alert('Please fill in both fields.');
+    if ((!message.trim() && !file) || !unlockDate) {
+        alert('Please add a message or a file, and an unlock date.');
         return;
     }
 
@@ -94,7 +209,17 @@ document.getElementById('lock-btn').addEventListener('click', async () => {
         return;
     }
 
-    if (new TextEncoder().encode(message).length > MAX_MESSAGE_BYTES) {
+    if (file && message.trim()) {
+        alert('Lock a message or a file, not both. Clear one of them.');
+        return;
+    }
+
+    if (file && file.size > MAX_LOCK_FILE_BYTES) {
+        alert('File exceeds the 25 MB limit.');
+        return;
+    }
+
+    if (!file && new TextEncoder().encode(message).length > MAX_MESSAGE_BYTES) {
         alert('Message exceeds the 1 MB limit.');
         return;
     }
@@ -113,20 +238,26 @@ document.getElementById('lock-btn').addEventListener('click', async () => {
 
         progressText.textContent = `Sealing vault to round #${targetRound}...`;
 
-        const payload = Buffer.from(message, 'utf8');
-        const ciphertext = await timelockEncrypt(targetRound, payload, createResilientClient());
-
-        // Immediately wipe plaintext from RAM & textarea
-        payload.fill(0);
-        document.getElementById('message').value = '';
+        let sealed;
+        if (file) {
+            sealed = { version: 3, ...await sealFile(file, targetRound) };
+            lockFileInput.value = '';
+            clearFileBtn.classList.add('hidden');
+        } else {
+            const payload = Buffer.from(message, 'utf8');
+            const ciphertext = await timelockEncrypt(targetRound, payload, createResilientClient());
+            // Wipe the plaintext buffer and textarea
+            payload.fill(0);
+            document.getElementById('message').value = '';
+            sealed = { version: 2, ciphertext };
+        }
 
         lockedVaultData = {
-            version: 2,
             scheme: 'drand-tlock',
             chainHash: CHAIN_INFO.hash,
             targetRound,
             unlockTime, // Display hint only — changing this cannot unlock the vault
-            ciphertext
+            ...sealed
         };
 
         document.documentElement.style.setProperty('--progress', '100%');
@@ -157,7 +288,7 @@ document.getElementById('download-btn').addEventListener('click', () => {
 });
 
 // --- COMPUTER B: Upload Vault File ---
-document.getElementById('vault-file').addEventListener('change', (e) => {
+document.getElementById('vault-file').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     const unlockBtn = document.getElementById('unlock-btn');
     const resultEl = document.getElementById('unlock-result');
@@ -165,35 +296,40 @@ document.getElementById('vault-file').addEventListener('change', (e) => {
     uploadedVaultData = null;
     unlockBtn.disabled = true;
     resultEl.classList.add('hidden');
+    clearFileOutput();
 
     if (!file) return;
-    if (file.size > MAX_FILE_BYTES) {
-        alert('Vault file exceeds 2 MB limit.');
+    if (file.size > MAX_VAULT_BYTES) {
+        alert('Vault file exceeds the 36 MB limit.');
         e.target.value = '';
         return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-        try {
-            const parsed = JSON.parse(event.target.result);
-            const isValid =
-                parsed &&
-                parsed.scheme === 'drand-tlock' &&
-                parsed.chainHash === CHAIN_INFO.hash &&
-                typeof parsed.ciphertext === 'string' &&
-                parsed.ciphertext.includes('-----BEGIN AGE ENCRYPTED FILE-----');
+    const isArmored = value =>
+        typeof value === 'string' && value.includes('-----BEGIN AGE ENCRYPTED FILE-----');
 
-            if (!isValid) throw new Error('Invalid vault schema');
+    try {
+        const parsed = JSON.parse(await file.text());
+        const isValid =
+            parsed &&
+            parsed.scheme === 'drand-tlock' &&
+            parsed.chainHash === CHAIN_INFO.hash &&
+            (parsed.version === 3
+                ? isArmored(parsed.lockedKey) &&
+                  typeof parsed.iv === 'string' &&
+                  typeof parsed.data === 'string'
+                : isArmored(parsed.ciphertext));
 
-            uploadedVaultData = parsed;
-            unlockBtn.disabled = false;
-        } catch (err) {
-            alert('Invalid or corrupted .futureproof vault file.');
-            e.target.value = '';
-        }
-    };
-    reader.readAsText(file);
+        if (!isValid) throw new Error('Invalid vault schema');
+        // Ignore this result if another file was picked while reading
+        if (e.target.files[0] !== file) return;
+
+        uploadedVaultData = parsed;
+        unlockBtn.disabled = false;
+    } catch (err) {
+        alert('Invalid or corrupted .futureproof vault file.');
+        e.target.value = '';
+    }
 });
 
 // Turns a decryption failure into an accurate explanation
@@ -229,18 +365,23 @@ document.getElementById('unlock-btn').addEventListener('click', async () => {
         document.documentElement.style.setProperty('--progress', '50%');
         progressText.textContent = 'Retrieving beacon signature...';
 
-        const client = createResilientClient();
+        const vault = uploadedVaultData;
+        const messageBox = resultEl.querySelector('.message-box');
+        clearFileOutput();
 
-        // Unlocks in milliseconds once the target round has been reached;
-        // automatically throws if the date has not arrived yet (a fast device clock does not help:
-        // the signature does not exist yet).
-        const decryptedBytes = await timelockDecrypt(uploadedVaultData.ciphertext, client);
+        // Fails if the round has not been published yet: a fast device clock
+        // does not help, because the signature does not exist yet
+        if (vault.version === 3) {
+            showFile(await openFile(vault));
+            messageBox.classList.add('hidden');
+        } else {
+            const bytes = await timelockDecrypt(vault.ciphertext, createResilientClient());
+            messageBox.textContent = new TextDecoder().decode(bytes);
+            messageBox.classList.remove('hidden');
+            bytes.fill(0);
+        }
 
         document.documentElement.style.setProperty('--progress', '100%');
-        const message = new TextDecoder().decode(decryptedBytes);
-        decryptedBytes.fill(0);
-
-        resultEl.querySelector('.message-box').textContent = message;
         resultEl.classList.remove('hidden');
     } catch (err) {
         console.error(err);

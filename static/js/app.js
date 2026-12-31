@@ -1,6 +1,12 @@
-// UI
+let lockedVaultData = null;
+let uploadedVaultData = null;
 
-let currentVaultData = null;
+// Prevent selecting past dates in the UI picker
+const unlockDateInput = document.getElementById('unlock-date');
+const localNow = new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 16);
+unlockDateInput.min = localNow;
 
 // --- Tab Switching ---
 document.querySelectorAll('.tab').forEach(tab => {
@@ -15,7 +21,11 @@ document.querySelectorAll('.tab').forEach(tab => {
 // --- Lock Vault Button ---
 document.getElementById('lock-btn').addEventListener('click', async () => {
     const message = document.getElementById('message').value.trim();
-    const unlockDate = document.getElementById('unlock-date').value;
+    const unlockDate = unlockDateInput.value;
+    const lockBtn = document.getElementById('lock-btn');
+    const progressEl = document.getElementById('lock-progress');
+    const progressText = progressEl.querySelector('.progress-text');
+    const resultEl = document.getElementById('lock-result');
 
     if (!message || !unlockDate) {
         alert('Please fill in both fields.');
@@ -23,60 +33,62 @@ document.getElementById('lock-btn').addEventListener('click', async () => {
     }
 
     const unlockTime = new Date(unlockDate).getTime();
-    if (unlockTime <= Date.now()) {
+    if (Number.isNaN(unlockTime) || unlockTime <= Date.now()) {
         alert('Unlock date must be in the future.');
         return;
     }
 
-    // Generate random seed
-    const seed = crypto.getRandomValues(new Uint8Array(32));
-    
-    // Show progress
-    const progressEl = document.getElementById('lock-progress');
-    const progressText = progressEl.querySelector('.progress-text');
+    resultEl.classList.add('hidden');
     progressEl.classList.remove('hidden');
-    document.getElementById('lock-btn').disabled = true;
+    lockBtn.disabled = true;
 
-    // Derive the encryption key via hashchain
-    const key = await deriveKeyFromSeed(seed, (pct) => {
-        document.documentElement.style.setProperty('--progress', pct + '%');
-        progressText.textContent = `Sealing your message... ${pct}%`;
-    });
+    try {
+        const rawSeed = crypto.getRandomValues(new Uint8Array(32));
+        const boundSeed = await bindSeedWithTimestamp(rawSeed, unlockTime);
 
-    progressText.textContent = 'Finalizing...';
+        const key = await deriveKeyFromSeed(boundSeed, (pct) => {
+            document.documentElement.style.setProperty('--progress', pct + '%');
+            progressText.textContent = `Sealing your message... ${pct}%`;
+        });
 
-    // Encrypt the message with AES-GCM
-    const cryptoKey = await crypto.subtle.importKey(
-        'raw', key, { name: 'AES-GCM' }, false, ['encrypt']
-    );
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const encoded = new TextEncoder().encode(message);
-    const ciphertext = await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv }, cryptoKey, encoded
-    );
+        progressText.textContent = 'Finalizing...';
 
-    // Build the vault file
-    currentVaultData = {
-        version: 1,
-        unlockTime,
-        seed: Array.from(seed),
-        iv: Array.from(iv),
-        ciphertext: Array.from(new Uint8Array(ciphertext))
-    };
+        const cryptoKey = await crypto.subtle.importKey(
+            'raw', key, { name: 'AES-GCM' }, false, ['encrypt']
+        );
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const encoded = new TextEncoder().encode(message);
+        const ciphertext = await crypto.subtle.encrypt(
+            { name: 'AES-GCM', iv }, cryptoKey, encoded
+        );
 
-    // Show result
-    progressEl.classList.add('hidden');
-    document.getElementById('lock-btn').disabled = false;
-    document.getElementById('lock-result').classList.remove('hidden');
+        lockedVaultData = {
+            version: 1,
+            unlockTime,
+            seed: Array.from(rawSeed),
+            iv: Array.from(iv),
+            ciphertext: Array.from(new Uint8Array(ciphertext))
+        };
+
+        resultEl.classList.remove('hidden');
+    } catch (err) {
+        alert('Failed to seal the vault.');
+        console.error(err);
+    } finally {
+        progressEl.classList.add('hidden');
+        lockBtn.disabled = false;
+    }
 });
 
 // --- Download Vault File ---
 document.getElementById('download-btn').addEventListener('click', () => {
-    const blob = new Blob([JSON.stringify(currentVaultData)], { type: 'application/json' });
+    if (!lockedVaultData) return;
+
+    const blob = new Blob([JSON.stringify(lockedVaultData, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `futureproof-${currentVaultData.unlockTime}.futureproof`;
+    a.download = `futureproof-${lockedVaultData.unlockTime}.futureproof`;
     a.click();
     URL.revokeObjectURL(url);
 });
@@ -84,15 +96,35 @@ document.getElementById('download-btn').addEventListener('click', () => {
 // --- Upload Vault File ---
 document.getElementById('vault-file').addEventListener('change', (e) => {
     const file = e.target.files[0];
+    const unlockBtn = document.getElementById('unlock-btn');
+    const resultEl = document.getElementById('unlock-result');
+
+    uploadedVaultData = null;
+    unlockBtn.disabled = true;
+    resultEl.classList.add('hidden');
+
     if (!file) return;
 
     const reader = new FileReader();
     reader.onload = (event) => {
         try {
-            currentVaultData = JSON.parse(event.target.result);
-            document.getElementById('unlock-btn').disabled = false;
+            const parsed = JSON.parse(event.target.result);
+            const isValid =
+                parsed &&
+                typeof parsed.unlockTime === 'number' &&
+                Array.isArray(parsed.seed) && parsed.seed.length === 32 &&
+                Array.isArray(parsed.iv) && parsed.iv.length === 12 &&
+                Array.isArray(parsed.ciphertext) && parsed.ciphertext.length > 0;
+
+            if (!isValid) {
+                throw new Error('Invalid vault schema');
+            }
+
+            uploadedVaultData = parsed;
+            unlockBtn.disabled = false;
         } catch (err) {
-            alert('Invalid vault file.');
+            alert('Invalid or corrupted .futureproof vault file.');
+            e.target.value = '';
         }
     };
     reader.readAsText(file);
@@ -100,79 +132,83 @@ document.getElementById('vault-file').addEventListener('change', (e) => {
 
 // --- Unlock Vault Button ---
 document.getElementById('unlock-btn').addEventListener('click', async () => {
-    if (!currentVaultData) return;
+    if (!uploadedVaultData) return;
 
-    // Check if the unlock time has passed
-    if (Date.now() < currentVaultData.unlockTime) {
-        const remaining = currentVaultData.unlockTime - Date.now();
+    if (Date.now() < uploadedVaultData.unlockTime) {
+        const remaining = uploadedVaultData.unlockTime - Date.now();
         const days = Math.floor(remaining / (1000 * 60 * 60 * 24));
         const hours = Math.floor((remaining % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-        const minutes = Math.floor((remaining % (1000 * 60 * 60)) / (1000 * 60));
+        const minutes = Math.ceil((remaining % (1000 * 60 * 60)) / (1000 * 60));
         alert(`⏰ This vault is still sealed.\n\nIt unlocks in ${days} days, ${hours} hours, and ${minutes} minutes.`);
         return;
     }
 
-    // Show progress
+    const unlockBtn = document.getElementById('unlock-btn');
     const progressEl = document.getElementById('unlock-progress');
     const progressText = progressEl.querySelector('.progress-text');
+    const resultEl = document.getElementById('unlock-result');
+
+    resultEl.classList.add('hidden');
     progressEl.classList.remove('hidden');
-    document.getElementById('unlock-btn').disabled = true;
+    unlockBtn.disabled = true;
 
-    // Re-derive the key via hashchain
-    const seed = new Uint8Array(currentVaultData.seed);
-    const key = await deriveKeyFromSeed(seed, (pct) => {
-        document.documentElement.style.setProperty('--progress', pct + '%');
-        progressText.textContent = `Verifying time-lock... ${pct}%`;
-    });
-
-    progressText.textContent = 'Decrypting...';
-
-    // Decrypt
     try {
+        const rawSeed = new Uint8Array(uploadedVaultData.seed);
+        const boundSeed = await bindSeedWithTimestamp(rawSeed, uploadedVaultData.unlockTime);
+
+        const key = await deriveKeyFromSeed(boundSeed, (pct) => {
+            document.documentElement.style.setProperty('--progress', pct + '%');
+            progressText.textContent = `Verifying time-lock... ${pct}%`;
+        });
+
+        progressText.textContent = 'Decrypting...';
+
         const cryptoKey = await crypto.subtle.importKey(
             'raw', key, { name: 'AES-GCM' }, false, ['decrypt']
         );
-        const iv = new Uint8Array(currentVaultData.iv);
-        const ciphertext = new Uint8Array(currentVaultData.ciphertext);
+        const iv = new Uint8Array(uploadedVaultData.iv);
+        const ciphertext = new Uint8Array(uploadedVaultData.ciphertext);
         const decrypted = await crypto.subtle.decrypt(
             { name: 'AES-GCM', iv }, cryptoKey, ciphertext
         );
 
         const message = new TextDecoder().decode(decrypted);
-        
-        progressEl.classList.add('hidden');
-        document.getElementById('unlock-btn').disabled = false;
-        const resultEl = document.getElementById('unlock-result');
         resultEl.querySelector('.message-box').textContent = message;
         resultEl.classList.remove('hidden');
     } catch (err) {
-        alert('Failed to decrypt. The vault file may be corrupted.');
-        document.getElementById('unlock-btn').disabled = false;
+        alert('Failed to decrypt. The vault file may be corrupted or tampered with.');
+    } finally {
         progressEl.classList.add('hidden');
+        unlockBtn.disabled = false;
     }
 });
 
-
-// HASHCHAIN TIME-LOCK ENGINE
-// The key is derived by computing N sequential SHA-256 hashes.
-// This cannot be skipped, parallelized, or overridden.
-
-const HASH_ITERATIONS = 2_000_000; // ~5-10 seconds on modern CPU
+// --- CRYPTO ENGINE ---
+const HASH_ITERATIONS = 2_000_000;
 
 async function sha256(data) {
     const hash = await crypto.subtle.digest('SHA-256', data);
     return new Uint8Array(hash);
 }
 
+async function bindSeedWithTimestamp(rawSeed, unlockTime) {
+    const timeBytes = new TextEncoder().encode(String(unlockTime));
+    const combined = new Uint8Array(rawSeed.length + timeBytes.length);
+    combined.set(rawSeed);
+    combined.set(timeBytes, rawSeed.length);
+    return sha256(combined);
+}
+
 async function deriveKeyFromSeed(seed, onProgress) {
     let current = seed;
     const interval = Math.floor(HASH_ITERATIONS / 100);
-    
+
     for (let i = 0; i < HASH_ITERATIONS; i++) {
         current = await sha256(current);
         if (i % interval === 0 && onProgress) {
             onProgress(Math.floor((i / HASH_ITERATIONS) * 100));
         }
     }
+    if (onProgress) onProgress(100);
     return current;
 }

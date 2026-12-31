@@ -68,35 +68,138 @@ function base64ToBytes(text) {
     return bytes;
 }
 
-// Encrypts the file with a fresh AES key. Only that key is time-locked.
-// Plaintext layout: [4-byte header length][JSON header: name][file bytes]
-async function sealFile(file, targetRound) {
-    const header = new TextEncoder().encode(JSON.stringify({ name: file.name }));
-    const content = new Uint8Array(await file.arrayBuffer());
+// --- Destination keys (ECDH P-256) ---
+const CODE_PREFIX = 'fp1:';
+const CURVE = { name: 'ECDH', namedCurve: 'P-256' };
+const PBKDF2_ITERATIONS = 600000;
+const MIN_PASSPHRASE_LENGTH = 10;
 
-    const plain = new Uint8Array(4 + header.length + content.length);
-    new DataView(plain.buffer).setUint32(0, header.length);
-    plain.set(header, 4);
-    plain.set(content, 4 + header.length);
+// Short identifier two people can compare on a call
+async function fingerprint(publicBytes) {
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', publicBytes));
+    return Array.from(hash.subarray(0, 8), b => b.toString(16).padStart(2, '0'))
+        .join('').toUpperCase().match(/.{4}/g).join(' ');
+}
+
+// Throws if the text is not a valid public code
+async function parsePublicCode(text) {
+    const code = text.replace(/\s+/g, '');
+    if (!code.startsWith(CODE_PREFIX)) throw new Error('Not a public code');
+    const bytes = base64ToBytes(code.slice(CODE_PREFIX.length));
+    const key = await crypto.subtle.importKey('raw', bytes, CURVE, false, []);
+    return { key, bytes };
+}
+
+async function passphraseKey(passphrase, salt, iterations) {
+    const material = await crypto.subtle.importKey(
+        'raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']
+    );
+    return crypto.subtle.deriveKey(
+        { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
+        material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+    );
+}
+
+// Creates a key pair. The private half is stored only in the passphrase-protected key file.
+async function createKeyFile(passphrase) {
+    const pair = await crypto.subtle.generateKey(CURVE, true, ['deriveBits']);
+    const publicBytes = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+    const privateBytes = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const wrappingKey = await passphraseKey(passphrase, salt, PBKDF2_ITERATIONS);
+    const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, wrappingKey, privateBytes);
+    privateBytes.fill(0);
+
+    return {
+        type: 'futureproof-key',
+        publicCode: CODE_PREFIX + bytesToBase64(publicBytes),
+        iterations: PBKDF2_ITERATIONS,
+        salt: bytesToBase64(salt),
+        iv: bytesToBase64(iv),
+        privateKey: bytesToBase64(new Uint8Array(encrypted))
+    };
+}
+
+async function unlockPrivateKey(keyFile, passphrase) {
+    const data = JSON.parse(await keyFile.text());
+    if (data.type !== 'futureproof-key') throw new Error('Not a key file');
+    const wrappingKey = await passphraseKey(passphrase, base64ToBytes(data.salt), data.iterations);
+    const privateBytes = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: base64ToBytes(data.iv) }, wrappingKey, base64ToBytes(data.privateKey)
+    );
+    const key = await crypto.subtle.importKey('pkcs8', privateBytes, CURVE, false, ['deriveBits']);
+    new Uint8Array(privateBytes).fill(0);
+    return key;
+}
+
+// Derives the key that protects the file key, from one private and one public key
+async function sharedKey(privateKey, publicKey, ephemeralBytes) {
+    const secret = await crypto.subtle.deriveBits({ name: 'ECDH', public: publicKey }, privateKey, 256);
+    const material = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+        {
+            name: 'HKDF',
+            hash: 'SHA-256',
+            salt: ephemeralBytes,
+            info: new TextEncoder().encode('futureproof-v4')
+        },
+        material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+    );
+}
+
+// Encrypts the content with a fresh AES key. That key is encrypted to the
+// destination's public key, and the result is then time-locked.
+// Plaintext layout: [4-byte header length][JSON header][content]
+// Locked key layout: [65-byte ephemeral public key][12-byte IV][48-byte wrapped key]
+async function sealContent(header, content, destination, targetRound) {
+    const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+    const plain = new Uint8Array(4 + headerBytes.length + content.length);
+    new DataView(plain.buffer).setUint32(0, headerBytes.length);
+    plain.set(headerBytes, 4);
+    plain.set(content, 4 + headerBytes.length);
 
     const rawKey = crypto.getRandomValues(new Uint8Array(32));
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const key = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['encrypt']);
     const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
 
-    const keyBuffer = Buffer.from(rawKey);
-    const lockedKey = await timelockEncrypt(targetRound, keyBuffer, createResilientClient());
+    const ephemeral = await crypto.subtle.generateKey(CURVE, false, ['deriveBits']);
+    const ephemeralBytes = new Uint8Array(await crypto.subtle.exportKey('raw', ephemeral.publicKey));
+    const wrapIv = crypto.getRandomValues(new Uint8Array(12));
+    const wrappingKey = await sharedKey(ephemeral.privateKey, destination.key, ephemeralBytes);
+    const wrapped = new Uint8Array(
+        await crypto.subtle.encrypt({ name: 'AES-GCM', iv: wrapIv }, wrappingKey, rawKey)
+    );
+
+    const envelope = Buffer.concat([ephemeralBytes, wrapIv, wrapped]);
+    const lockedKey = await timelockEncrypt(targetRound, envelope, createResilientClient());
 
     plain.fill(0);
     content.fill(0);
     rawKey.fill(0);
-    keyBuffer.fill(0);
 
     return { lockedKey, iv: bytesToBase64(iv), data: bytesToBase64(data) };
 }
 
-async function openFile(vault) {
-    const rawKey = await timelockDecrypt(vault.lockedKey, createResilientClient());
+// Version 4 needs the private key. Version 3 (older file vaults) does not.
+async function openBundle(vault, privateKey) {
+    let rawKey = await timelockDecrypt(vault.lockedKey, createResilientClient());
+
+    if (vault.version === 4) {
+        const envelope = new Uint8Array(rawKey);
+        const ephemeralBytes = envelope.slice(0, 65);
+        const ephemeralKey = await crypto.subtle.importKey('raw', ephemeralBytes, CURVE, false, []);
+        const wrappingKey = await sharedKey(privateKey, ephemeralKey, ephemeralBytes);
+        try {
+            rawKey = new Uint8Array(await crypto.subtle.decrypt(
+                { name: 'AES-GCM', iv: envelope.slice(65, 77) }, wrappingKey, envelope.slice(77)
+            ));
+        } catch {
+            throw new UserError('This vault was not sealed for your key.');
+        }
+    }
+
     const key = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['decrypt']);
     rawKey.fill(0);
 
@@ -107,11 +210,17 @@ async function openFile(vault) {
 
     const headerLength = new DataView(plain.buffer).getUint32(0);
     const header = JSON.parse(new TextDecoder().decode(plain.subarray(4, 4 + headerLength)));
+    const content = plain.subarray(4 + headerLength);
+
+    if (header.type === 'text') return { type: 'text', content };
+
     // Strip path separators and control characters from the stored name
     const name = String(header.name).replace(/[\\/\u0000-\u001f\u007f]/g, '_') || 'unlocked-file';
-
-    return { name, content: plain.subarray(4 + headerLength) };
+    return { type: 'file', name, content };
 }
+
+// An error whose message can be shown to the user as it is
+class UserError extends Error {}
 
 // Decides from the file's first bytes. Only these formats are previewed, never SVG or HTML.
 function imageType(bytes) {
@@ -192,6 +301,7 @@ document.querySelectorAll('.tab').forEach(tab => {
 document.getElementById('lock-btn').addEventListener('click', async () => {
     const message = document.getElementById('message').value;
     const file = lockFileInput.files[0];
+    const destinationText = destinationInput.value;
     const unlockDate = unlockDateInput.value;
     const lockBtn = document.getElementById('lock-btn');
     const progressEl = document.getElementById('lock-progress');
@@ -224,6 +334,15 @@ document.getElementById('lock-btn').addEventListener('click', async () => {
         return;
     }
 
+    let destination;
+    try {
+        destination = await parsePublicCode(destinationText);
+    } catch {
+        alert('Enter the recipient\'s public key in Destination. It starts with "fp1:".\n\n' +
+            'To lock something for yourself, create a key in "My Keys" and use your own.');
+        return;
+    }
+
     lockedVaultData = null;
     resultEl.classList.add('hidden');
     progressEl.classList.remove('hidden');
@@ -240,19 +359,18 @@ document.getElementById('lock-btn').addEventListener('click', async () => {
 
         let sealed;
         if (file) {
-            sealed = { version: 3, ...await sealFile(file, targetRound) };
+            const content = new Uint8Array(await file.arrayBuffer());
+            sealed = await sealContent({ type: 'file', name: file.name }, content, destination, targetRound);
             lockFileInput.value = '';
             clearFileBtn.classList.add('hidden');
         } else {
-            const payload = Buffer.from(message, 'utf8');
-            const ciphertext = await timelockEncrypt(targetRound, payload, createResilientClient());
-            // Wipe the plaintext buffer and textarea
-            payload.fill(0);
+            const content = new TextEncoder().encode(message);
+            sealed = await sealContent({ type: 'text' }, content, destination, targetRound);
             document.getElementById('message').value = '';
-            sealed = { version: 2, ciphertext };
         }
 
         lockedVaultData = {
+            version: 4,
             scheme: 'drand-tlock',
             chainHash: CHAIN_INFO.hash,
             targetRound,
@@ -295,6 +413,7 @@ document.getElementById('vault-file').addEventListener('change', async (e) => {
 
     uploadedVaultData = null;
     unlockBtn.disabled = true;
+    keyFields.classList.add('hidden');
     resultEl.classList.add('hidden');
     clearFileOutput();
 
@@ -314,7 +433,7 @@ document.getElementById('vault-file').addEventListener('change', async (e) => {
             parsed &&
             parsed.scheme === 'drand-tlock' &&
             parsed.chainHash === CHAIN_INFO.hash &&
-            (parsed.version === 3
+            (parsed.version === 3 || parsed.version === 4
                 ? isArmored(parsed.lockedKey) &&
                   typeof parsed.iv === 'string' &&
                   typeof parsed.data === 'string'
@@ -325,6 +444,7 @@ document.getElementById('vault-file').addEventListener('change', async (e) => {
         if (e.target.files[0] !== file) return;
 
         uploadedVaultData = parsed;
+        keyFields.classList.toggle('hidden', parsed.version !== 4);
         unlockBtn.disabled = false;
     } catch (err) {
         alert('Invalid or corrupted .futureproof vault file.');
@@ -334,6 +454,8 @@ document.getElementById('vault-file').addEventListener('change', async (e) => {
 
 // Turns a decryption failure into an accurate explanation
 function unlockErrorMessage(err) {
+    if (err instanceof UserError) return err.message;
+
     // The round comes from the encrypted file itself, not the editable unlockTime hint
     const early = /too early.*round (\d+)/.exec(err.message);
     if (early) {
@@ -357,6 +479,14 @@ document.getElementById('unlock-btn').addEventListener('click', async () => {
     const progressText = progressEl.querySelector('.progress-text');
     const resultEl = document.getElementById('unlock-result');
 
+    const vault = uploadedVaultData;
+    const keyFile = document.getElementById('key-file').files[0];
+    const passphraseInput = document.getElementById('key-passphrase');
+    if (vault.version === 4 && (!keyFile || !passphraseInput.value)) {
+        alert('This vault needs your private key file and its passphrase.');
+        return;
+    }
+
     resultEl.classList.add('hidden');
     progressEl.classList.remove('hidden');
     unlockBtn.disabled = true;
@@ -365,21 +495,39 @@ document.getElementById('unlock-btn').addEventListener('click', async () => {
         document.documentElement.style.setProperty('--progress', '50%');
         progressText.textContent = 'Retrieving beacon signature...';
 
-        const vault = uploadedVaultData;
         const messageBox = resultEl.querySelector('.message-box');
         clearFileOutput();
 
+        let privateKey;
+        if (vault.version === 4) {
+            progressText.textContent = 'Opening your private key...';
+            try {
+                privateKey = await unlockPrivateKey(keyFile, passphraseInput.value);
+            } catch {
+                throw new UserError('Wrong passphrase, or not a valid key file.');
+            }
+            progressText.textContent = 'Retrieving beacon signature...';
+        }
+
         // Fails if the round has not been published yet: a fast device clock
         // does not help, because the signature does not exist yet
-        if (vault.version === 3) {
-            showFile(await openFile(vault));
+        let opened;
+        if (vault.version === 3 || vault.version === 4) {
+            opened = await openBundle(vault, privateKey);
+        } else {
+            const content = await timelockDecrypt(vault.ciphertext, createResilientClient());
+            opened = { type: 'text', content };
+        }
+
+        if (opened.type === 'file') {
+            showFile(opened);
             messageBox.classList.add('hidden');
         } else {
-            const bytes = await timelockDecrypt(vault.ciphertext, createResilientClient());
-            messageBox.textContent = new TextDecoder().decode(bytes);
+            messageBox.textContent = new TextDecoder().decode(opened.content);
             messageBox.classList.remove('hidden');
-            bytes.fill(0);
+            opened.content.fill(0);
         }
+        passphraseInput.value = '';
 
         document.documentElement.style.setProperty('--progress', '100%');
         resultEl.classList.remove('hidden');
@@ -389,5 +537,95 @@ document.getElementById('unlock-btn').addEventListener('click', async () => {
     } finally {
         progressEl.classList.add('hidden');
         unlockBtn.disabled = false;
+    }
+});
+
+// --- Destination field ---
+const destinationInput = document.getElementById('destination');
+const keyFields = document.getElementById('key-fields');
+
+destinationInput.addEventListener('input', async () => {
+    const hint = document.getElementById('destination-hint');
+    const text = destinationInput.value;
+    let message = '';
+    if (text.trim()) {
+        try {
+            const { bytes } = await parsePublicCode(text);
+            message = `Key fingerprint: ${await fingerprint(bytes)}`;
+        } catch {
+            message = 'This is not a valid public key yet.';
+        }
+    }
+    // Skip stale results if the field changed while checking
+    if (destinationInput.value === text) hint.textContent = message;
+});
+
+// --- My Keys ---
+async function showPublicKey(publicCode) {
+    const { bytes } = await parsePublicCode(publicCode);
+    document.getElementById('public-code').value = publicCode;
+    document.getElementById('public-fingerprint').textContent =
+        `Key fingerprint: ${await fingerprint(bytes)}`;
+    document.getElementById('key-result').classList.remove('hidden');
+}
+
+document.getElementById('create-key-btn').addEventListener('click', async () => {
+    const first = document.getElementById('new-passphrase');
+    const second = document.getElementById('confirm-passphrase');
+    const button = document.getElementById('create-key-btn');
+
+    if (first.value.length < MIN_PASSPHRASE_LENGTH) {
+        alert(`Use a passphrase of at least ${MIN_PASSPHRASE_LENGTH} characters.`);
+        return;
+    }
+    if (first.value !== second.value) {
+        alert('The passphrases do not match.');
+        return;
+    }
+
+    button.disabled = true;
+    try {
+        const keyData = await createKeyFile(first.value);
+        const url = URL.createObjectURL(new Blob([JSON.stringify(keyData, null, 2)], { type: 'application/json' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'my-private-key.fpkey';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+        first.value = '';
+        second.value = '';
+        await showPublicKey(keyData.publicCode);
+    } catch (err) {
+        console.error(err);
+        alert('Could not create the keys. Open the page from a file, localhost or HTTPS.');
+    } finally {
+        button.disabled = false;
+    }
+});
+
+document.getElementById('show-key-file').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+        await showPublicKey(JSON.parse(await file.text()).publicCode);
+    } catch {
+        alert('Not a valid key file.');
+    }
+    e.target.value = '';
+});
+
+document.getElementById('copy-code-btn').addEventListener('click', async () => {
+    const field = document.getElementById('public-code');
+    const button = document.getElementById('copy-code-btn');
+    try {
+        await navigator.clipboard.writeText(field.value);
+        button.textContent = 'Copied';
+        setTimeout(() => { button.textContent = 'Copy Public Key'; }, 2000);
+    } catch {
+        field.select();
+        alert('Press Ctrl+C to copy the selected key.');
     }
 });

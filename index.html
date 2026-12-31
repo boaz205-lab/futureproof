@@ -34,6 +34,7 @@
         <div class="tabs">
             <button class="tab active" data-tab="lock">Lock a Vault</button>
             <button class="tab" data-tab="unlock">Open a Vault</button>
+            <button class="tab" data-tab="keys">My Keys</button>
         </div>
 
         <!-- LOCK SCREEN -->
@@ -44,6 +45,10 @@
             <label for="lock-file">Or lock a file (any type, up to 25 MB)</label>
             <input type="file" id="lock-file">
             <button type="button" id="clear-file-btn" class="btn-link hidden">Remove file</button>
+
+            <label for="destination">Destination (recipient's public key)</label>
+            <input type="text" id="destination" placeholder="fp1:..." autocomplete="off" spellcheck="false">
+            <p id="destination-hint" class="small hint"></p>
 
             <label for="unlock-date">Unlock date & time</label>
             <input type="datetime-local" id="unlock-date">
@@ -57,7 +62,7 @@
 
             <div id="lock-result" class="result hidden">
                 <p>Your vault is sealed!</p>
-                <p class="small">Download the file and keep it safe. It can only be opened on or after the unlock date.</p>
+                <p class="small">Download the file and keep it safe. Only the destination's private key can open it, on or after the unlock date.</p>
                 <button id="download-btn" class="btn-secondary">Download Vault File</button>
             </div>
         </section>
@@ -66,6 +71,13 @@
         <section id="unlock-screen" class="screen">
             <label for="vault-file">Upload your vault file</label>
             <input type="file" id="vault-file" accept=".futureproof">
+
+            <div id="key-fields" class="hidden">
+                <label for="key-file">Your private key file</label>
+                <input type="file" id="key-file" accept=".fpkey">
+                <label for="key-passphrase">Key passphrase</label>
+                <input type="password" id="key-passphrase" autocomplete="current-password">
+            </div>
 
             <button id="unlock-btn" class="btn-primary" disabled>Open the Vault</button>
 
@@ -81,6 +93,28 @@
                     <img id="file-preview" class="preview hidden" alt="Preview of the unlocked image">
                     <a id="file-download" class="btn-secondary">Download File</a>
                 </div>
+            </div>
+        </section>
+
+        <!-- KEYS SCREEN -->
+        <section id="keys-screen" class="screen">
+            <p class="small hint">Create your keys once. Keep the private key file and passphrase safe: if you lose either, vaults sent to you can never be opened.</p>
+
+            <label for="new-passphrase">Passphrase (at least 10 characters)</label>
+            <input type="password" id="new-passphrase" autocomplete="new-password">
+            <label for="confirm-passphrase">Repeat passphrase</label>
+            <input type="password" id="confirm-passphrase" autocomplete="new-password">
+            <button id="create-key-btn" class="btn-primary">Create My Keys</button>
+
+            <label for="show-key-file" class="spaced">Already have a key file? Show its public key</label>
+            <input type="file" id="show-key-file" accept=".fpkey">
+
+            <div id="key-result" class="result hidden">
+                <p>Your public key</p>
+                <p class="small">Send this to anyone who wants to lock something for you. It is safe to share.</p>
+                <textarea id="public-code" class="code" readonly></textarea>
+                <p id="public-fingerprint" class="small"></p>
+                <button id="copy-code-btn" class="btn-secondary">Copy Public Key</button>
             </div>
         </section>
 

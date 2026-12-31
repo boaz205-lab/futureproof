@@ -2,7 +2,7 @@
 
 **Seal a message today. Open it when the time is right—and not a second before.**
 
-Future-Proof is a zero-dependency, client-side cryptographic time-lock vault. Write a message or choose a file, pick a future date and time, download your encrypted `.futureproof` file, and shut down your computer. When the target date arrives, you (or anyone you share the file with) can clone this repository on any machine and unlock the vault in milliseconds.
+Future-Proof is a zero-dependency, client-side cryptographic time-lock vault. Write a message or choose a file, pick a future date and time, download your encrypted `.futureproof` file, and shut down your computer. When the target date arrives, the recipient you sealed it for can clone this repository on any machine and unlock the vault.
 
 ---
 
@@ -17,8 +17,9 @@ cd futureproof
 
 Open `index.html` directly in any modern web browser (or serve it with any static file server).
 
-1. **Lock a Vault:** Enter a message or choose a file (up to 25 MB), pick an unlock date/time, click **Seal the Vault**, and download the `.futureproof` file.
-2. **Open a Vault:** On or after the unlock date, open `index.html` on any computer, upload the `.futureproof` file, and click **Open the Vault**.
+0. **Create Your Keys (recipient, once):** In **My Keys**, choose a passphrase, save the `.fpkey` file and send your public key to the sender.
+1. **Lock a Vault:** Enter a message or choose a file (up to 25 MB), enter the recipient's public key as the destination, pick an unlock date/time, click **Seal the Vault**, and download the `.futureproof` file.
+2. **Open a Vault:** On or after the unlock date, open `index.html` on any computer, upload the `.futureproof` file, add your private key file and passphrase, and click **Open the Vault**.
 
 ---
 
@@ -33,7 +34,7 @@ Unlike traditional password-protected archives or server-side timers, Future-Pro
 
 ---
 
-**Files:** a file and its name are encrypted with a random AES-256-GCM key, and only that key is time-locked. PNG, JPEG, GIF and WebP images are previewed after unlocking; other types are downloaded.
+**Destination keys:** the message or file (and its name) is encrypted with a random AES-256-GCM key. That key is encrypted to the recipient's public key (ECDH P-256 and HKDF), and the result is time-locked. Opening needs both the date and the private key. The private key file is protected by the passphrase (PBKDF2-SHA-256, 600,000 iterations). Older vaults without a destination still open. PNG, JPEG, GIF and WebP images are previewed after unlocking; other types are downloaded.
 
 ## Technologies & Concepts Applied
 
@@ -64,9 +65,12 @@ Unlike traditional password-protected archives or server-side timers, Future-Pro
 | **Creator / Insider Early Access** | **Safe.** Even the person who created the vault cannot open it early—once encrypted, the key does not exist anywhere until the beacon reaches the target round. |
 | **Brute-Force / Supercomputer Cracking** | **Safe.** Breaking BLS12-381 elliptic curve cryptography or symmetric keys before the round arrives is computationally infeasible with classical hardware. |
 | **Network Eavesdropping (MITM)** | **Safe.** Your plaintext message never leaves your device; only public beacon metadata and round signatures travel over HTTPS. |
+| **Someone Else Gets the File** | **Safe.** They also need the recipient's private key file and passphrase. |
 | **Single Server / Endpoint Outage** | **Resilient.** The app queries several drand mirrors at once so a single downed server will not lock you out. |
 
 ### Known Limitations & Caveats
+* **No Key Recovery:** A lost private key file or passphrase cannot be replaced.
+* **Sender Is Not Verified:** Vaults are not signed. Confirm key fingerprints by another channel, because a swapped public key locks the vault to someone else.
 * **Internet Access Required:** A network request is needed only at unlock time, to retrieve the round's public signature. A device clock that runs slow will delay unlocking.
 * **Network Liveness:** Long-term decryption assumes the drand `quicknet` network remains active and honest until your chosen unlock date.
 * **Local Device Compromise:** If malware or a keylogger is actively recording your screen/keyboard *while* you type or view the unlocked message, cryptography cannot protect data on a compromised OS.
